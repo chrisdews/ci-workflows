@@ -206,20 +206,51 @@ jobs:
             echo "${DELIM}"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Run Gemini CLI
+      - name: Call Gemini API (read-only)
         id: gemini
-        uses: google-github-actions/run-gemini-cli@v0
         env:
-          GEMINI_CLI_TRUST_WORKSPACE: 'true'
-        with:
-          gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
-          gemini_model: ${{ steps.prepare.outputs.model }}
-          use_vertex_ai: ${{ inputs.use-vertex-ai }}
-          gcp_workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
-          gcp_project_id: ${{ inputs.gcp-project-id }}
-          gcp_location: ${{ inputs.gcp-location }}
-          gcp_service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
-          prompt: ${{ steps.prepare.outputs.prompt }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          MODEL: ${{ steps.prepare.outputs.model }}
+          PROMPT: ${{ steps.prepare.outputs.prompt }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$GEMINI_API_KEY" ]; then
+            echo "::error::GEMINI_API_KEY secret is missing or empty."
+            exit 1
+          fi
+
+          jq -n --arg text "$PROMPT" '{
+            contents: [{ role: "user", parts: [{ text: $text }] }]
+          }' > /tmp/gemini-request.json
+
+          HTTP_CODE=$(curl -sS --max-time 120 \
+            -o /tmp/gemini-response.json \
+            -w '%{http_code}' \
+            -H 'Content-Type: application/json' \
+            -H "x-goog-api-key: ${GEMINI_API_KEY}" \
+            -d @/tmp/gemini-request.json \
+            "https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent")
+
+          if [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 300 ]; then
+            echo "::error::Gemini API returned HTTP ${HTTP_CODE}"
+            cat /tmp/gemini-response.json
+            exit 1
+          fi
+
+          SUMMARY=$(jq -r '.candidates[0].content.parts | map(.text // "") | join("")' /tmp/gemini-response.json)
+          if [ -z "$SUMMARY" ]; then
+            echo "::error::Gemini API returned an empty response."
+            cat /tmp/gemini-response.json
+            exit 1
+          fi
+
+          DELIM="EOF_$(date +%s%N)"
+          {
+            echo "summary<<${DELIM}"
+            printf '%s\n' "$SUMMARY"
+            echo "${DELIM}"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Post PR comment
         env:
