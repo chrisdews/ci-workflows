@@ -9,6 +9,7 @@ Centralized, reusable GitHub Actions workflows and shared Google AI (Gemini) PR 
 - `gemini/config.json` — Default model, prompt path, diff size cap, and `<TICKET>-<slug>` team overrides.
 - `gemini/prompts/review.md` — Shared default review instructions (overridden by a calling repo's root `review.md`).
 - `templates/` — Minimal caller workflows to copy into new repositories.
+- `scripts/onboard-repo.sh` — One-command CLI to sync workflows, AI labels, Actions PR permission, and secrets/variables to one repo or `--all` your repos.
 
 ## How Precedence Works (Review Instructions & Config)
 Every review reads overrides from the calling repo's **target (base) branch** so a PR cannot weaken its own review rules:
@@ -16,7 +17,26 @@ Every review reads overrides from the calling repo's **target (base) branch** so
 2. `<caller>/.github/gemini/prompts/review.md` (or path from `config.json`)
 3. `ci-workflows/gemini/prompts/review.md` (shared default)
 
-## Onboarding a New Repo
+## Onboarding a New Repo (1-Command Setup)
+
+Run `scripts/onboard-repo.sh` from anywhere (requires authenticated `gh` CLI with `workflow` scope — run `gh auth refresh -s workflow` once if needed):
+
+```bash
+# Preview across all your non-archived, non-fork repos
+curl -fsSL https://raw.githubusercontent.com/chrisdews/ci-workflows/main/scripts/onboard-repo.sh | bash -s -- --all --dry-run
+
+# Onboard a single repo (opens a PR with workflows + sets labels, Actions PR permission & secrets)
+curl -fsSL https://raw.githubusercontent.com/chrisdews/ci-workflows/main/scripts/onboard-repo.sh \
+  | GEMINI_API_KEY="your-key" AI_PR_TOKEN="your-pat" bash -s -- my-repo
+
+# Roll out to all your repos at once
+curl -fsSL https://raw.githubusercontent.com/chrisdews/ci-workflows/main/scripts/onboard-repo.sh \
+  | GEMINI_API_KEY="your-key" AI_PR_TOKEN="your-pat" bash -s -- --all
+```
+
+Useful flags: `--direct` (commit straight to default branch instead of opening a PR), `--workflows ci,gemini-review,ai-issue-to-pr`, `--exclude repo1,repo2`, `--skip-secrets`, `--dry-run`.
+
+### Manual Onboarding
 1. Copy the caller workflows you want from `templates/.github/workflows/` (`ci.yml`, `gemini-review.yml`, `ai-issue-to-pr.yml`) into the new repo.
 2. Add `GEMINI_API_KEY` as a repository Actions secret (never store secrets in this repo).
 3. *(Optional)* Add a root `review.md` (or `AGENTS.md`) in the new repo for project-specific rules.
