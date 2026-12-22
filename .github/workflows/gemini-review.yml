@@ -23,6 +23,11 @@ on:
         required: false
         type: string
         default: ''
+      fallback-models:
+        description: Optional comma-separated fallback models tried on 429 quota, 503 unavailable, or 404 errors
+        required: false
+        type: string
+        default: ''
       use-vertex-ai:
         description: Set 'true' to call Gemini through Google Cloud Vertex AI instead of GEMINI_API_KEY
         required: false
@@ -95,6 +100,7 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
           COMMENT_BODY: ${{ github.event.comment.body }}
           INPUT_MODEL: ${{ inputs.gemini-model }}
+          INPUT_FALLBACK_MODELS: ${{ inputs.fallback-models }}
         run: |
           set -euo pipefail
 
@@ -144,6 +150,12 @@ jobs:
           TEAM_MODEL=$(jq -r --arg key "$TICKET_KEY" '.teams[$key].model // empty' /tmp/gemini-config.json)
           MODEL="${INPUT_MODEL:-${TEAM_MODEL:-$DEFAULT_MODEL}}"
 
+          if [ -n "${INPUT_FALLBACK_MODELS:-}" ]; then
+            FALLBACK_MODELS="$INPUT_FALLBACK_MODELS"
+          else
+            FALLBACK_MODELS=$(jq -r '(.default.fallback_models // ["gemini-3.6-flash"]) | join(",")' /tmp/gemini-config.json)
+          fi
+
           DEFAULT_PROMPT_PATH=$(jq -r '.default.prompt // "gemini/prompts/review.md"' /tmp/gemini-config.json)
           TEAM_PROMPT_PATH=$(jq -r --arg key "$TICKET_KEY" '.teams[$key].prompt // empty' /tmp/gemini-config.json)
           PROMPT_PATH="${TEAM_PROMPT_PATH:-$DEFAULT_PROMPT_PATH}"
@@ -180,6 +192,7 @@ jobs:
           DELIM="EOF_$(date +%s%N)"
           {
             echo "model=${MODEL}"
+            echo "fallback_models=${FALLBACK_MODELS}"
             echo "instructions_source=${INSTRUCTIONS_SOURCE}"
             echo "pr_number=${PR_NUMBER}"
             echo "head_sha=$(git rev-parse "${TARGET_REF}")"
@@ -237,6 +250,7 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           MODE: ${{ inputs.mode }}
           MODEL: ${{ steps.prepare.outputs.model }}
+          FALLBACK_MODELS: ${{ steps.prepare.outputs.fallback_models }}
         run: |
           set -euo pipefail
 
@@ -256,35 +270,77 @@ jobs:
             }' > /tmp/gemini-request.json
           fi
 
-          HTTP_CODE=0
-          for ATTEMPT in 1 2 3; do
-            HTTP_CODE=$(curl -sS --max-time 120 \
-              -o /tmp/gemini-response.json \
-              -w '%{http_code}' \
-              -H 'Content-Type: application/json' \
-              -H "x-goog-api-key: ${GEMINI_API_KEY}" \
-              -d @/tmp/gemini-request.json \
-              "https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent")
-
-            if [ "$HTTP_CODE" -ge 200 ] && [ "$HTTP_CODE" -lt 300 ]; then
-              break
+          # Build deduplicated candidate model list: primary first, then fallbacks.
+          CANDIDATES=("$MODEL")
+          IFS=',' read -r -a EXTRA <<< "${FALLBACK_MODELS:-}"
+          for RAW_FB in "${EXTRA[@]}"; do
+            FB=$(printf '%s' "$RAW_FB" | tr -d '[:space:]')
+            [ -z "$FB" ] && continue
+            DUP=false
+            for EXISTING in "${CANDIDATES[@]}"; do
+              if [ "$EXISTING" = "$FB" ]; then
+                DUP=true
+                break
+              fi
+            done
+            if [ "$DUP" = "false" ]; then
+              CANDIDATES+=("$FB")
             fi
-
-            if [ "$HTTP_CODE" = "429" ] || [ "$HTTP_CODE" = "503" ]; then
-              WAIT=$((ATTEMPT * 10))
-              echo "::warning::Gemini API returned HTTP ${HTTP_CODE} (attempt ${ATTEMPT}/3); retrying in ${WAIT}s..."
-              sleep "$WAIT"
-              continue
-            fi
-
-            break
           done
 
-          if [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 300 ]; then
-            echo "::error::Gemini API returned HTTP ${HTTP_CODE}"
+          HTTP_CODE=0
+          USED_MODEL=""
+          for CUR_MODEL in "${CANDIDATES[@]}"; do
+            echo "Trying Gemini model: ${CUR_MODEL}"
+            for ATTEMPT in 1 2; do
+              HTTP_CODE=$(curl -sS --max-time 120 \
+                -o /tmp/gemini-response.json \
+                -w '%{http_code}' \
+                -H 'Content-Type: application/json' \
+                -H "x-goog-api-key: ${GEMINI_API_KEY}" \
+                -d @/tmp/gemini-request.json \
+                "https://generativelanguage.googleapis.com/v1beta/models/${CUR_MODEL}:generateContent")
+
+              if [ "$HTTP_CODE" -ge 200 ] && [ "$HTTP_CODE" -lt 300 ]; then
+                USED_MODEL="$CUR_MODEL"
+                break 2
+              fi
+
+              if [ "$HTTP_CODE" = "429" ]; then
+                if grep -qiE 'per day|daily|quota exceeded' /tmp/gemini-response.json; then
+                  echo "::warning::Model ${CUR_MODEL} hit quota limit (HTTP 429); switching to next fallback model."
+                  break
+                fi
+                WAIT=$((ATTEMPT * 10))
+                echo "::warning::Model ${CUR_MODEL} rate-limited (HTTP 429, attempt ${ATTEMPT}/2); retrying in ${WAIT}s..."
+                sleep "$WAIT"
+                continue
+              fi
+
+              if [ "$HTTP_CODE" = "503" ]; then
+                WAIT=$((ATTEMPT * 10))
+                echo "::warning::Model ${CUR_MODEL} unavailable (HTTP 503, attempt ${ATTEMPT}/2); retrying in ${WAIT}s..."
+                sleep "$WAIT"
+                continue
+              fi
+
+              if [ "$HTTP_CODE" = "404" ]; then
+                echo "::warning::Model ${CUR_MODEL} unavailable (HTTP 404); switching to next fallback model."
+                break
+              fi
+
+              # Non-retryable error (e.g. 400/401/403) — fail fast.
+              break 2
+            done
+          done
+
+          if [ -z "$USED_MODEL" ]; then
+            echo "::error::All candidate Gemini models failed (last HTTP ${HTTP_CODE})"
             cat /tmp/gemini-response.json
             exit 1
           fi
+
+          echo "used_model=${USED_MODEL}" >> "$GITHUB_OUTPUT"
 
           jq -r '.candidates[0].content.parts | map(.text // "") | join("")' /tmp/gemini-response.json > /tmp/gemini-output.txt
           if [ ! -s /tmp/gemini-output.txt ]; then
@@ -299,7 +355,7 @@ jobs:
           MODE: ${{ inputs.mode }}
           PR_NUMBER: ${{ steps.prepare.outputs.pr_number }}
           HEAD_SHA: ${{ steps.prepare.outputs.head_sha }}
-          MODEL: ${{ steps.prepare.outputs.model }}
+          MODEL: ${{ steps.gemini.outputs.used_model }}
           INSTRUCTIONS_SOURCE: ${{ steps.prepare.outputs.instructions_source }}
         run: |
           set -euo pipefail

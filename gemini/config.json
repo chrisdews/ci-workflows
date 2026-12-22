@@ -1,6 +1,7 @@
 {
   "default": {
     "model": "gemini-3.8-flash",
+    "fallback_models": ["gemini-3.6-flash"],
     "prompt": "gemini/prompts/review.md",
     "max_diff_bytes": 200000
   },

@@ -22,6 +22,11 @@ on:
         required: false
         type: string
         default: ''
+      fallback-models:
+        description: Comma-separated fallback models tried on 429 quota, 503 unavailable, or 404 errors
+        required: false
+        type: string
+        default: 'gemini-3.6-flash'
       install-command:
         description: Custom dependency install command (auto-detects npm/pnpm/yarn if empty)
         required: false
@@ -68,6 +73,7 @@ jobs:
       MAX_AUTO_FIXES: ${{ inputs.max-auto-fixes }}
       RESOLVE_THREADS: ${{ inputs.resolve-threads }}
       EFFECTIVE_MODEL: ${{ inputs.gemini-model || 'gemini-3.8-flash' }}
+      FALLBACK_MODELS: ${{ inputs.fallback-models }}
       GH_TOKEN: ${{ secrets.AI_PR_TOKEN || github.token }}
 
     steps:
@@ -234,6 +240,7 @@ jobs:
         run: npm install -g @google/gemini-cli
 
       - name: Build fix context and run Gemini CLI
+        id: gemini_fix
         if: steps.meta.outputs.proceed == 'true'
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -262,7 +269,51 @@ jobs:
           4. Run lint, typecheck, test, and build checks and fix any issues introduced.
           5. Write a concise summary of what you fixed (or skipped and why) to /tmp/ai-fix-summary.md."
 
-          timeout 360 gemini --yolo --model "${EFFECTIVE_MODEL}" -p "${INSTRUCTION}" < /tmp/fix-context.md
+          CANDIDATES=("$EFFECTIVE_MODEL")
+          IFS=',' read -r -a EXTRA <<< "${FALLBACK_MODELS:-}"
+          for RAW_FB in "${EXTRA[@]}"; do
+            FB=$(printf '%s' "$RAW_FB" | tr -d '[:space:]')
+            [ -z "$FB" ] && continue
+            DUP=false
+            for EXISTING in "${CANDIDATES[@]}"; do
+              if [ "$EXISTING" = "$FB" ]; then
+                DUP=true
+                break
+              fi
+            done
+            if [ "$DUP" = "false" ]; then
+              CANDIDATES+=("$FB")
+            fi
+          done
+
+          USED_MODEL=""
+          for CUR_MODEL in "${CANDIDATES[@]}"; do
+            echo "Trying Gemini CLI model: ${CUR_MODEL}"
+            set +e
+            timeout 360 gemini --yolo --model "${CUR_MODEL}" -p "${INSTRUCTION}" < /tmp/fix-context.md 2>&1 | tee /tmp/gemini-cli.log
+            RC=${PIPESTATUS[0]}
+            set -e
+
+            if [ "$RC" -eq 0 ]; then
+              USED_MODEL="$CUR_MODEL"
+              break
+            fi
+
+            if grep -qiE 'status: 429|code: 429|quota exceeded|exhausted your daily quota|status: 503|code: 503|UNAVAILABLE|status: 404|code: 404|no longer available' /tmp/gemini-cli.log; then
+              echo "::warning::Model ${CUR_MODEL} hit quota/availability limit; switching to next fallback model."
+              continue
+            fi
+
+            echo "::error::Gemini CLI failed on ${CUR_MODEL} (exit ${RC}) with a non-fallback error."
+            exit "$RC"
+          done
+
+          if [ -z "$USED_MODEL" ]; then
+            echo "::error::All candidate Gemini CLI models failed."
+            exit 1
+          fi
+
+          echo "used_model=${USED_MODEL}" >> "$GITHUB_OUTPUT"
 
       - name: Guard and verify changes
         if: steps.meta.outputs.proceed == 'true'
@@ -307,6 +358,7 @@ jobs:
         if: steps.meta.outputs.proceed == 'true'
         env:
           HAS_AI_PR_TOKEN: ${{ secrets.AI_PR_TOKEN != '' }}
+          USED_MODEL: ${{ steps.gemini_fix.outputs.used_model }}
         run: |
           set -euo pipefail
 
@@ -348,7 +400,7 @@ jobs:
 
           {
             printf '### Gemini Auto-Fix (`%s`)\n' "$COMMIT_SHA"
-            printf '_Model: `%s` · Threads resolved: %s_\n\n' "$EFFECTIVE_MODEL" "$RESOLVE_THREADS"
+            printf '_Model: `%s` · Threads resolved: %s_\n\n' "${USED_MODEL}" "$RESOLVE_THREADS"
             printf '%s%s\n' "$SUMMARY" "$NOTE"
           } > /tmp/fix-comment.md
           gh pr comment "${PR_NUMBER}" --body-file /tmp/fix-comment.md
