@@ -182,7 +182,10 @@ jobs:
             echo "model=${MODEL}"
             echo "instructions_source=${INSTRUCTIONS_SOURCE}"
             echo "pr_number=${PR_NUMBER}"
-            echo "prompt<<${DELIM}"
+            echo "head_sha=$(git rev-parse "${TARGET_REF}")"
+          } >> "$GITHUB_OUTPUT"
+
+          {
             printf '%s\n\n' "$INSTRUCTIONS"
             if [ "$MODE" = "mention" ]; then
               printf 'You were mentioned with `@gemini-review` on PR #%s ("%s", `%s` -> `%s`).\n' "$PR_NUMBER" "$PR_TITLE" "$HEAD_REF" "$BASE_REF"
@@ -202,16 +205,38 @@ jobs:
             printf '\n## Git Diff\n```diff\n'
             cat /tmp/pr.diff
             printf '\n```\n\n'
-            printf 'Respond with markdown review comments only. Do not edit any files.\n'
-            echo "${DELIM}"
-          } >> "$GITHUB_OUTPUT"
+            if [ "$MODE" = "review" ]; then
+              cat <<'EOF_JSON'
+          Respond ONLY with valid JSON matching this exact schema (no markdown fences):
+          {
+            "summary": "1-2 sentence overall review summary.",
+            "findings": [
+              {
+                "path": "relative/path/from/diff.ts",
+                "line": 42,
+                "severity": "High",
+                "title": "Short issue title",
+                "body": "Concise explanation and suggested fix."
+              }
+            ]
+          }
+          Rules:
+          - `line` must be a new-file (right-side) line number visible in the diff hunk.
+          - `severity` must be "High", "Medium", or "Low".
+          - Only report real, actionable issues. If there are no actionable issues, return `"findings": []`.
+          - Do not edit any files or claim to have pushed commits.
+          EOF_JSON
+            else
+              printf 'Respond with markdown review comments only. Do not edit any files.\n'
+            fi
+          } > /tmp/gemini-prompt.txt
 
       - name: Call Gemini API (read-only)
         id: gemini
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          MODE: ${{ inputs.mode }}
           MODEL: ${{ steps.prepare.outputs.model }}
-          PROMPT: ${{ steps.prepare.outputs.prompt }}
         run: |
           set -euo pipefail
 
@@ -220,9 +245,16 @@ jobs:
             exit 1
           fi
 
-          jq -n --arg text "$PROMPT" '{
-            contents: [{ role: "user", parts: [{ text: $text }] }]
-          }' > /tmp/gemini-request.json
+          if [ "$MODE" = "review" ]; then
+            jq -n --rawfile text /tmp/gemini-prompt.txt '{
+              contents: [{ role: "user", parts: [{ text: $text }] }],
+              generationConfig: { responseMimeType: "application/json" }
+            }' > /tmp/gemini-request.json
+          else
+            jq -n --rawfile text /tmp/gemini-prompt.txt '{
+              contents: [{ role: "user", parts: [{ text: $text }] }]
+            }' > /tmp/gemini-request.json
+          fi
 
           HTTP_CODE=0
           for ATTEMPT in 1 2 3; do
@@ -254,38 +286,144 @@ jobs:
             exit 1
           fi
 
-          SUMMARY=$(jq -r '.candidates[0].content.parts | map(.text // "") | join("")' /tmp/gemini-response.json)
-          if [ -z "$SUMMARY" ]; then
+          jq -r '.candidates[0].content.parts | map(.text // "") | join("")' /tmp/gemini-response.json > /tmp/gemini-output.txt
+          if [ ! -s /tmp/gemini-output.txt ]; then
             echo "::error::Gemini API returned an empty response."
             cat /tmp/gemini-response.json
             exit 1
           fi
 
-          DELIM="EOF_$(date +%s%N)"
-          {
-            echo "summary<<${DELIM}"
-            printf '%s\n' "$SUMMARY"
-            echo "${DELIM}"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Post PR comment
+      - name: Post PR review or reply
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           MODE: ${{ inputs.mode }}
           PR_NUMBER: ${{ steps.prepare.outputs.pr_number }}
+          HEAD_SHA: ${{ steps.prepare.outputs.head_sha }}
           MODEL: ${{ steps.prepare.outputs.model }}
           INSTRUCTIONS_SOURCE: ${{ steps.prepare.outputs.instructions_source }}
-          BODY: ${{ steps.gemini.outputs.summary }}
         run: |
           set -euo pipefail
+
           if [ "$MODE" = "mention" ]; then
-            HEADING="### Gemini AI Reply"
-          else
-            HEADING="### Gemini AI Review"
+            {
+              printf '### Gemini AI Reply\n'
+              printf '_Model: `%s` · Instructions: `%s` · Read-only_\n\n' "$MODEL" "$INSTRUCTIONS_SOURCE"
+              cat /tmp/gemini-output.txt
+              printf '\n'
+            } > /tmp/comment.md
+            gh pr comment "$PR_NUMBER" --body-file /tmp/comment.md
+            exit 0
           fi
-          {
-            printf '%s\n' "$HEADING"
-            printf '_Model: `%s` · Instructions: `%s` · Read-only_\n\n' "$MODEL" "$INSTRUCTIONS_SOURCE"
-            printf '%s\n' "$BODY"
-          } > /tmp/comment.md
-          gh pr comment "$PR_NUMBER" --body-file /tmp/comment.md
+
+          python3 - <<'PY'
+          import json, os, re, subprocess, sys
+
+          raw = open("/tmp/gemini-output.txt", "r", encoding="utf-8").read().strip()
+          diff_text = open("/tmp/pr.diff", "r", encoding="utf-8", errors="replace").read()
+          model = os.environ["MODEL"]
+          source = os.environ["INSTRUCTIONS_SOURCE"]
+          pr_number = os.environ["PR_NUMBER"]
+          head_sha = os.environ["HEAD_SHA"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+
+          # Parse valid RIGHT-side line numbers present in the diff so GitHub never 422s.
+          valid_lines = {}
+          cur_file = None
+          new_line = 0
+          for line in diff_text.splitlines():
+              if line.startswith("+++ b/"):
+                  cur_file = line[6:]
+                  valid_lines.setdefault(cur_file, set())
+              elif line.startswith("+++ /dev/null"):
+                  cur_file = None
+              elif line.startswith("@@ ") and cur_file:
+                  m = re.search(r"\+(\d+)(?:,(\d+))?", line)
+                  if m:
+                      new_line = int(m.group(1))
+              elif cur_file:
+                  if line.startswith("+") and not line.startswith("+++"):
+                      valid_lines[cur_file].add(new_line)
+                      new_line += 1
+                  elif line.startswith(" "):
+                      valid_lines[cur_file].add(new_line)
+                      new_line += 1
+
+          # Strip accidental markdown code fences if present.
+          cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.IGNORECASE | re.DOTALL).strip()
+
+          header = f"### Gemini AI Review\n_Model: `{model}` · Instructions: `{source}` · Read-only_\n\n"
+          inline_comments = []
+          overflow_findings = []
+
+          try:
+              parsed = json.loads(cleaned)
+              summary = str(parsed.get("summary", "")).strip() or "Automated review complete."
+              findings = parsed.get("findings") or []
+              for f in findings:
+                  path = str(f.get("path", "")).strip()
+                  try:
+                      line_no = int(f.get("line", 0))
+                  except (TypeError, ValueError):
+                      line_no = 0
+                  severity = str(f.get("severity", "Medium")).strip() or "Medium"
+                  title = str(f.get("title", "Review finding")).strip()
+                  body = str(f.get("body", "")).strip()
+                  comment_body = f"**[{severity}] {title}**\n\n{body}"
+                  if path in valid_lines and line_no in valid_lines[path]:
+                      inline_comments.append({
+                          "path": path,
+                          "line": line_no,
+                          "side": "RIGHT",
+                          "body": comment_body,
+                      })
+                  else:
+                      loc = f"`{path}:{line_no}`" if path and line_no else (f"`{path}`" if path else "")
+                      overflow_findings.append(f"- **[{severity}] {title}** {loc}\n  {body}")
+              body_text = header + summary
+              if overflow_findings:
+                  body_text += "\n\n#### Additional Findings\n" + "\n".join(overflow_findings)
+              elif not inline_comments:
+                  body_text += "\n\nNo blocking issues found."
+              else:
+                  body_text += f"\n\nPosted **{len(inline_comments)}** inline review thread(s). Resolve all threads before merging."
+          except Exception:
+              body_text = header + raw
+
+          payload = {
+              "commit_id": head_sha,
+              "event": "COMMENT",
+              "body": body_text,
+          }
+          if inline_comments:
+              payload["comments"] = inline_comments
+
+          with open("/tmp/review-payload.json", "w", encoding="utf-8") as fh:
+              json.dump(payload, fh)
+
+          res = subprocess.run(
+              ["gh", "api", "--method", "POST", f"repos/{repo}/pulls/{pr_number}/reviews", "--input", "/tmp/review-payload.json"],
+              capture_output=True,
+              text=True,
+          )
+          if res.returncode != 0 and inline_comments:
+              print(f"::warning::Inline review API failed ({res.stderr.strip()}); retrying without inline anchors.")
+              fallback = {
+                  "commit_id": head_sha,
+                  "event": "COMMENT",
+                  "body": body_text + "\n\n" + "\n\n".join(
+                      f"**`{c['path']}:{c['line']}`**\n{c['body']}" for c in inline_comments
+                  ),
+              }
+              with open("/tmp/review-payload.json", "w", encoding="utf-8") as fh:
+                  json.dump(fallback, fh)
+              res = subprocess.run(
+                  ["gh", "api", "--method", "POST", f"repos/{repo}/pulls/{pr_number}/reviews", "--input", "/tmp/review-payload.json"],
+                  capture_output=True,
+                  text=True,
+              )
+
+          if res.returncode != 0:
+              sys.stderr.write(res.stderr)
+              sys.exit(res.returncode)
+          print(f"Posted PR review with {len(inline_comments)} inline thread(s).")
+          PY

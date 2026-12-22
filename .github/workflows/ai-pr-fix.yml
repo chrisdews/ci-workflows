@@ -1,0 +1,354 @@
+name: Reusable AI PR Review Fixer
+
+on:
+  workflow_call:
+    inputs:
+      pr-number:
+        description: Pull request number to address review threads on
+        required: true
+        type: number
+      node-version:
+        description: Node.js version to install
+        required: false
+        type: string
+        default: '24'
+      working-directory:
+        description: Subdirectory containing project files
+        required: false
+        type: string
+        default: '.'
+      gemini-model:
+        description: Optional Gemini model override (defaults to gemini-3.8-flash)
+        required: false
+        type: string
+        default: ''
+      install-command:
+        description: Custom dependency install command (auto-detects npm/pnpm/yarn if empty)
+        required: false
+        type: string
+        default: ''
+      verify-command:
+        description: Custom verification command (auto-detects lint/typecheck/test/build for Node repos if empty)
+        required: false
+        type: string
+        default: ''
+      max-auto-fixes:
+        description: Maximum number of [ai-fix] commits allowed on a PR branch (loop guard)
+        required: false
+        type: number
+        default: 2
+      resolve-threads:
+        description: Resolve addressed review threads via GraphQL after pushing verified fixes
+        required: false
+        type: boolean
+        default: true
+    secrets:
+      GEMINI_API_KEY:
+        description: Google AI Studio API key for Gemini CLI
+        required: true
+      AI_PR_TOKEN:
+        description: Optional PAT (Contents/Issues/Pull requests write) so pushed fixes re-trigger CI & Gemini PR Review
+        required: false
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+
+jobs:
+  fix:
+    name: AI PR Auto-Fix
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PR_NUMBER: ${{ inputs.pr-number }}
+      WORKING_DIR: ${{ inputs.working-directory }}
+      INSTALL_COMMAND: ${{ inputs.install-command }}
+      VERIFY_COMMAND: ${{ inputs.verify-command }}
+      MAX_AUTO_FIXES: ${{ inputs.max-auto-fixes }}
+      RESOLVE_THREADS: ${{ inputs.resolve-threads }}
+      EFFECTIVE_MODEL: ${{ inputs.gemini-model || 'gemini-3.8-flash' }}
+      GH_TOKEN: ${{ secrets.AI_PR_TOKEN || github.token }}
+
+    steps:
+      - name: Validate inputs and authorize actor
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${PR_NUMBER:-}" ] || [ "${PR_NUMBER}" = "0" ] || ! [[ "${PR_NUMBER}" =~ ^[0-9]+$ ]]; then
+            echo "::error::A valid numeric pr-number is required."
+            exit 1
+          fi
+
+          if [ "${GITHUB_ACTOR}" = "${GITHUB_REPOSITORY_OWNER}" ]; then
+            echo "Authorized repository owner: ${GITHUB_ACTOR}"
+            exit 0
+          fi
+
+          PERM=$(gh api "repos/${GITHUB_REPOSITORY}/collaborators/${GITHUB_ACTOR}/permission" --jq '.permission' 2>/dev/null || echo "none")
+          case "$PERM" in
+            admin|maintain|write)
+              echo "Authorized collaborator ${GITHUB_ACTOR} (${PERM})"
+              ;;
+            *)
+              echo "::error::Actor '${GITHUB_ACTOR}' (${PERM}) is not authorized to trigger AI PR auto-fix."
+              exit 1
+              ;;
+          esac
+
+      - name: Verify GEMINI_API_KEY is configured
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          if [ -z "${GEMINI_API_KEY:-}" ]; then
+            echo "::error::GEMINI_API_KEY secret is not set."
+            exit 1
+          fi
+
+      - name: Fetch PR metadata and unresolved review threads
+        id: meta
+        run: |
+          set -euo pipefail
+
+          PR_JSON=$(gh pr view "${PR_NUMBER}" --json number,title,headRefName,baseRefName,isCrossRepository,state)
+          STATE=$(printf '%s' "$PR_JSON" | jq -r '.state')
+          IS_FORK=$(printf '%s' "$PR_JSON" | jq -r '.isCrossRepository')
+          HEAD_REF=$(printf '%s' "$PR_JSON" | jq -r '.headRefName')
+          BASE_REF=$(printf '%s' "$PR_JSON" | jq -r '.baseRefName')
+
+          if [ "$STATE" != "OPEN" ]; then
+            echo "::notice::PR #${PR_NUMBER} is ${STATE}; skipping."
+            echo "proceed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$IS_FORK" = "true" ]; then
+            echo "::error::Refusing to push auto-fixes to a fork PR."
+            exit 1
+          fi
+
+          if [ "$HEAD_REF" = "$BASE_REF" ]; then
+            echo "::error::Refusing to push auto-fixes to base branch '${BASE_REF}'."
+            exit 1
+          fi
+
+          OWNER="${GITHUB_REPOSITORY%%/*}"
+          NAME="${GITHUB_REPOSITORY##*/}"
+
+          gh api graphql \
+            -f owner="$OWNER" \
+            -f name="$NAME" \
+            -F number="$PR_NUMBER" \
+            -f query='
+              query($owner: String!, $name: String!, $number: Int!) {
+                repository(owner: $owner, name: $name) {
+                  pullRequest(number: $number) {
+                    reviewThreads(first: 50) {
+                      nodes {
+                        id
+                        isResolved
+                        isOutdated
+                        path
+                        line
+                        comments(first: 10) {
+                          nodes {
+                            databaseId
+                            author { login }
+                            body
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }' > /tmp/threads-raw.json
+
+          jq '[.data.repository.pullRequest.reviewThreads.nodes[] | select(.isResolved == false)]' /tmp/threads-raw.json > /tmp/unresolved-threads.json
+          THREAD_COUNT=$(jq 'length' /tmp/unresolved-threads.json)
+
+          echo "Found ${THREAD_COUNT} unresolved review thread(s) on PR #${PR_NUMBER}."
+          if [ "$THREAD_COUNT" -eq 0 ]; then
+            gh pr comment "${PR_NUMBER}" --body "No unresolved review threads found on PR #${PR_NUMBER}; nothing to auto-fix."
+            echo "proceed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          {
+            echo "proceed=true"
+            echo "head_ref=${HEAD_REF}"
+            echo "base_ref=${BASE_REF}"
+            echo "thread_count=${THREAD_COUNT}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout PR head branch
+        if: steps.meta.outputs.proceed == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.head_ref }}
+          fetch-depth: 0
+          token: ${{ secrets.AI_PR_TOKEN || github.token }}
+
+      - name: Check auto-fix loop guard
+        if: steps.meta.outputs.proceed == 'true'
+        run: |
+          set -euo pipefail
+          BASE_REF="${{ steps.meta.outputs.base_ref }}"
+          git fetch origin "$BASE_REF"
+          FIX_COUNT=$(git log --grep='\[ai-fix\]' --oneline "origin/${BASE_REF}..HEAD" | wc -l | tr -d ' ')
+          echo "Existing [ai-fix] commits on branch: ${FIX_COUNT} (limit: ${MAX_AUTO_FIXES})"
+          if [ "$FIX_COUNT" -ge "$MAX_AUTO_FIXES" ]; then
+            echo "::error::Reached max-auto-fixes limit (${MAX_AUTO_FIXES}) on this PR branch."
+            gh pr comment "${PR_NUMBER}" --body "Auto-fix stopped: reached the limit of \`${MAX_AUTO_FIXES}\` \`[ai-fix]\` commits on this PR. Please review manually."
+            exit 1
+          fi
+
+      - name: Setup Node.js
+        if: steps.meta.outputs.proceed == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node-version }}
+
+      - name: Install project dependencies
+        if: steps.meta.outputs.proceed == 'true'
+        run: |
+          set -euo pipefail
+          cd "${WORKING_DIR}"
+          if [ -n "${INSTALL_COMMAND:-}" ]; then
+            bash -euo pipefail -c "${INSTALL_COMMAND}"
+          elif [ -f "package-lock.json" ]; then
+            npm ci
+          elif [ -f "pnpm-lock.yaml" ]; then
+            corepack enable
+            pnpm install --frozen-lockfile
+          elif [ -f "yarn.lock" ]; then
+            corepack enable
+            yarn install --frozen-lockfile
+          elif [ -f "package.json" ]; then
+            npm install
+          fi
+
+      - name: Install Gemini CLI
+        if: steps.meta.outputs.proceed == 'true'
+        run: npm install -g @google/gemini-cli
+
+      - name: Build fix context and run Gemini CLI
+        if: steps.meta.outputs.proceed == 'true'
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_CLI_TRUST_WORKSPACE: 'true'
+        run: |
+          set -euo pipefail
+
+          {
+            echo "# Unresolved PR Review Threads for PR #${PR_NUMBER}"
+            echo ""
+            jq -r '.[] | "## Thread ID: \(.id)\n- File: `\(.path // "general"):\(.line // "?")`\n" + (.comments.nodes | map("**@\(.author.login // "unknown"):**\n\(.body)\n") | join("\n")) + "\n"' /tmp/unresolved-threads.json
+            for GUIDE in review.md AGENTS.md GEMINI.md; do
+              if [ -f "${GUIDE}" ]; then
+                echo "## Repository Guidelines (${GUIDE})"
+                cat "${GUIDE}"
+                echo ""
+              fi
+            done
+          } > /tmp/fix-context.md
+
+          INSTRUCTION="You are addressing the unresolved PR review threads provided on stdin (working directory: ${WORKING_DIR}).
+          Rules:
+          1. Apply minimal, focused edits that fix each valid review finding.
+          2. Do NOT modify files under .github/workflows/ or commit secrets.
+          3. Do NOT run git commit, git push, or gh commands — leave edits in the working tree.
+          4. Run lint, typecheck, test, and build checks and fix any issues introduced.
+          5. Write a concise summary of what you fixed (or skipped and why) to /tmp/ai-fix-summary.md."
+
+          timeout 360 gemini --yolo --model "${EFFECTIVE_MODEL}" -p "${INSTRUCTION}" < /tmp/fix-context.md
+
+      - name: Guard and verify changes
+        if: steps.meta.outputs.proceed == 'true'
+        run: |
+          set -euo pipefail
+
+          if [ -d ".gemini" ] && [ -z "$(git ls-files .gemini)" ]; then
+            rm -rf .gemini
+          fi
+
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "::notice::Gemini produced no file changes."
+            gh pr comment "${PR_NUMBER}" --body "Auto-fix ran but produced no file changes. Please review the unresolved threads manually."
+            exit 1
+          fi
+
+          if git status --porcelain -- .github/workflows | grep -q .; then
+            echo "::error::Refusing to push automated edits to .github/workflows/."
+            exit 1
+          fi
+
+          cd "${WORKING_DIR}"
+          if [ -n "${VERIFY_COMMAND:-}" ]; then
+            bash -euo pipefail -c "${VERIFY_COMMAND}"
+          elif [ -f "package.json" ]; then
+            if jq -e '.scripts.lint // empty' package.json >/dev/null; then
+              npm run lint
+            fi
+            if [ -f "tsconfig.json" ]; then
+              npx tsc --noEmit
+            fi
+            TEST_SCRIPT=$(jq -r '.scripts.test // empty' package.json)
+            if [ -n "${TEST_SCRIPT}" ] && [[ "${TEST_SCRIPT}" != *"no test specified"* ]]; then
+              npm test
+            fi
+            if jq -e '.scripts.build // empty' package.json >/dev/null; then
+              npm run build
+            fi
+          fi
+
+      - name: Commit, push fixes, and resolve threads
+        if: steps.meta.outputs.proceed == 'true'
+        env:
+          HAS_AI_PR_TOKEN: ${{ secrets.AI_PR_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+
+          HEAD_REF="${{ steps.meta.outputs.head_ref }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -A
+          git commit -m "[ai-fix] Address PR #${PR_NUMBER} review feedback"
+          git push origin "HEAD:${HEAD_REF}"
+          COMMIT_SHA=$(git rev-parse --short HEAD)
+
+          if [ "${RESOLVE_THREADS}" = "true" ]; then
+            for THREAD_ID in $(jq -r '.[].id' /tmp/unresolved-threads.json); do
+              gh api graphql \
+                -f threadId="$THREAD_ID" \
+                -f body="Addressed in \`${COMMIT_SHA}\` by automated review fixer (checks passed)." \
+                -f query='
+                  mutation($threadId: ID!, $body: String!) {
+                    addPullRequestReviewThreadReply(input: { pullRequestReviewThreadId: $threadId, body: $body }) {
+                      comment { id }
+                    }
+                    resolveReviewThread(input: { threadId: $threadId }) {
+                      thread { isResolved }
+                    }
+                  }' >/dev/null || echo "::warning::Failed to resolve thread ${THREAD_ID}"
+            done
+          fi
+
+          SUMMARY="Applied fixes in \`${COMMIT_SHA}\` and verified checks pass."
+          if [ -f /tmp/ai-fix-summary.md ]; then
+            SUMMARY=$(cat /tmp/ai-fix-summary.md)
+          fi
+
+          NOTE=""
+          if [ "${HAS_AI_PR_TOKEN}" != "true" ]; then
+            NOTE=$'\n\n_Note: pushed with the default `GITHUB_TOKEN`, so CI/review will not auto-re-run until `AI_PR_TOKEN` is configured (push or re-run checks manually if required)._'
+          fi
+
+          {
+            printf '### Gemini Auto-Fix (`%s`)\n' "$COMMIT_SHA"
+            printf '_Model: `%s` · Threads resolved: %s_\n\n' "$EFFECTIVE_MODEL" "$RESOLVE_THREADS"
+            printf '%s%s\n' "$SUMMARY" "$NOTE"
+          } > /tmp/fix-comment.md
+          gh pr comment "${PR_NUMBER}" --body-file /tmp/fix-comment.md

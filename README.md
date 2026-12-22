@@ -4,7 +4,8 @@ Centralized, reusable GitHub Actions workflows and shared Google AI (Gemini) PR 
 
 ## What's Inside
 - `.github/workflows/ci.yml` — Reusable Node.js CI (`npm ci`, lint, typecheck, `npm test --if-present`, build).
-- `.github/workflows/gemini-review.yml` — Read-only Gemini PR review and `@gemini-review` thread replies.
+- `.github/workflows/gemini-review.yml` — Read-only Gemini PR review (posts resolvable inline review threads) and `@gemini-review` thread replies.
+- `.github/workflows/ai-pr-fix.yml` — Separate opt-in auto-fix workflow (triggers on `@gemini-fix`, `auto-fix` label, or `workflow_dispatch`), verifies changes, pushes to the PR branch, and resolves addressed threads.
 - `.github/workflows/ai-issue-to-pr.yml` — Reusable Gemini CLI issue-to-PR pipeline (triggers on `ai-ready` label or `workflow_dispatch`, verifies changes with auto-retry, opens a PR).
 - `gemini/config.json` — Default model, prompt path, diff size cap, and `<TICKET>-<slug>` team overrides.
 - `gemini/prompts/review.md` — Shared default review instructions (overridden by a calling repo's root `review.md`).
@@ -51,6 +52,6 @@ Useful flags: `--direct` (commit straight to default branch instead of opening a
 > **Important:** Under a personal GitHub account (`chrisdews`), this repo must be **public** for other repos to call its reusable workflows (private cross-repo calling requires a GitHub Organization).
 
 ## Required Status Checks (Branch Ruleset)
-When enforcing these reusable workflows on `main`/`master`, select:
+When enforcing these reusable workflows on `main`/`master`, enable **Require conversation resolution before merging** and select:
 - `ci / CI (Lint, Typecheck & Build)`
 - `review / Automated PR Review`
