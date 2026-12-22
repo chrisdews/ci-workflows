@@ -1,0 +1,33 @@
+name: AI Issue to PR
+
+on:
+  issues:
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        description: 'GitHub Issue number to implement'
+        required: true
+        type: number
+
+concurrency:
+  group: ai-issue-to-pr-${{ github.event.issue.number || inputs.issue_number }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+
+jobs:
+  implement:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'issues' && github.event.label.name == 'ai-ready')
+    uses: chrisdews/ci-workflows/.github/workflows/ai-issue-to-pr.yml@main
+    with:
+      issue-number: ${{ github.event.issue.number || inputs.issue_number }}
+      gemini-model: ${{ vars.GEMINI_MODEL }}
+    secrets:
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      AI_PR_TOKEN: ${{ secrets.AI_PR_TOKEN }}

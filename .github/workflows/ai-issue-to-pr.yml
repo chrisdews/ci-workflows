@@ -1,0 +1,429 @@
+name: Reusable AI Issue to PR
+
+on:
+  workflow_call:
+    inputs:
+      issue-number:
+        description: Issue number to implement (defaults to the triggering issue number)
+        required: false
+        type: number
+        default: 0
+      base-branch:
+        description: Target base branch (defaults to the repository default branch)
+        required: false
+        type: string
+        default: ''
+      node-version:
+        description: Node.js version to install (used for Gemini CLI and Node projects)
+        required: false
+        type: string
+        default: '24'
+      working-directory:
+        description: Subdirectory containing project files (for install/verify commands)
+        required: false
+        type: string
+        default: '.'
+      gemini-model:
+        description: Optional Gemini model override (e.g. vars.GEMINI_MODEL)
+        required: false
+        type: string
+        default: ''
+      install-command:
+        description: Custom dependency install command (auto-detects npm/pnpm/yarn if empty)
+        required: false
+        type: string
+        default: ''
+      verify-command:
+        description: Custom verification command (auto-detects lint/typecheck/test/build for Node repos if empty)
+        required: false
+        type: string
+        default: ''
+      trigger-label:
+        description: Issue label that triggers this workflow
+        required: false
+        type: string
+        default: 'ai-ready'
+      draft-pr:
+        description: Open the generated pull request as a draft
+        required: false
+        type: boolean
+        default: false
+      max-fix-attempts:
+        description: Number of automatic Gemini fix-up retries when verification fails
+        required: false
+        type: number
+        default: 1
+    secrets:
+      GEMINI_API_KEY:
+        description: Google AI Studio API key for Gemini CLI
+        required: true
+      AI_PR_TOKEN:
+        description: Optional PAT (Contents/Issues/Pull requests write) so opened PRs automatically trigger CI and review workflows
+        required: false
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+
+jobs:
+  implement:
+    name: AI Issue to PR
+    if: >-
+      github.event_name != 'issues' ||
+      github.event.label.name == inputs.trigger-label
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      ISSUE_NUMBER: ${{ inputs.issue-number || github.event.issue.number }}
+      BASE_BRANCH: ${{ inputs.base-branch || github.event.repository.default_branch }}
+      TRIGGER_LABEL: ${{ inputs.trigger-label }}
+      WORKING_DIR: ${{ inputs.working-directory }}
+      INSTALL_COMMAND: ${{ inputs.install-command }}
+      VERIFY_COMMAND: ${{ inputs.verify-command }}
+      DRAFT_PR: ${{ inputs.draft-pr }}
+      MAX_FIX_ATTEMPTS: ${{ inputs.max-fix-attempts }}
+      GH_TOKEN: ${{ secrets.AI_PR_TOKEN || github.token }}
+
+    steps:
+      - name: Validate inputs and authorize trigger actor
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${ISSUE_NUMBER:-}" ] || [ "${ISSUE_NUMBER}" = "0" ] || ! [[ "${ISSUE_NUMBER}" =~ ^[0-9]+$ ]]; then
+            echo "::error::A valid numeric issue-number is required."
+            exit 1
+          fi
+
+          if [ "${GITHUB_ACTOR}" = "${GITHUB_REPOSITORY_OWNER}" ]; then
+            echo "Authorized repository owner: ${GITHUB_ACTOR}"
+            exit 0
+          fi
+
+          PERM=$(gh api "repos/${GITHUB_REPOSITORY}/collaborators/${GITHUB_ACTOR}/permission" --jq '.permission' 2>/dev/null || echo "none")
+          case "$PERM" in
+            admin|maintain|write)
+              echo "Authorized collaborator ${GITHUB_ACTOR} (${PERM})"
+              ;;
+            *)
+              echo "::error::Actor '${GITHUB_ACTOR}' (${PERM}) is not authorized to trigger AI PR automation."
+              exit 1
+              ;;
+          esac
+
+      - name: Verify GEMINI_API_KEY is configured
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          if [ -z "${GEMINI_API_KEY:-}" ]; then
+            echo "::error::GEMINI_API_KEY secret is not set."
+            exit 1
+          fi
+
+      - name: Ensure labels exist and mark in progress
+        id: start
+        run: |
+          set -euo pipefail
+
+          gh label create "ai-task" --color "5319E7" --description "Work ticket structured for AI implementation" 2>/dev/null || true
+          gh label create "${TRIGGER_LABEL}" --color "0E8A16" --description "Trigger automated AI PR creation" 2>/dev/null || true
+          gh label create "ai-in-progress" --color "FBCA04" --description "AI agent is currently implementing this issue" 2>/dev/null || true
+          gh label create "ai-pr-open" --color "1D76DB" --description "AI has opened a pull request for this issue" 2>/dev/null || true
+          gh label create "ai-failed" --color "D93F0B" --description "Automated AI implementation failed; check workflow logs" 2>/dev/null || true
+
+          gh issue edit "${ISSUE_NUMBER}" \
+            --remove-label "${TRIGGER_LABEL}" \
+            --remove-label "ai-failed" \
+            --add-label "ai-in-progress" || true
+
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          gh issue comment "${ISSUE_NUMBER}" --body "Gemini is working on this issue. Follow progress in [this workflow run](${RUN_URL})."
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.base-branch || github.event.repository.default_branch }}
+          fetch-depth: 0
+          token: ${{ secrets.AI_PR_TOKEN || github.token }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node-version }}
+
+      - name: Install project dependencies
+        run: |
+          set -euo pipefail
+          cd "${WORKING_DIR}"
+
+          if [ -n "${INSTALL_COMMAND:-}" ]; then
+            bash -euo pipefail -c "${INSTALL_COMMAND}"
+          elif [ -f "package-lock.json" ]; then
+            npm ci
+          elif [ -f "pnpm-lock.yaml" ]; then
+            corepack enable
+            pnpm install --frozen-lockfile
+          elif [ -f "yarn.lock" ]; then
+            corepack enable
+            yarn install --frozen-lockfile
+          elif [ -f "package.json" ]; then
+            npm install
+          else
+            echo "No Node lockfile detected and no install-command provided; skipping dependency install."
+          fi
+
+      - name: Install Gemini CLI
+        run: npm install -g @google/gemini-cli
+
+      - name: Fetch issue context and create branch
+        id: context
+        run: |
+          set -euo pipefail
+
+          gh issue view "${ISSUE_NUMBER}" --json number,title,body,comments > /tmp/issue.json
+
+          RAW_TITLE=$(jq -r '.title' /tmp/issue.json)
+          CLEAN_TITLE=$(printf '%s' "$RAW_TITLE" | tr -d '\r\n' | sed -E 's/^\[AI\]:?[[:space:]]*//')
+          if [ -z "${CLEAN_TITLE}" ]; then
+            CLEAN_TITLE="Implement issue #${ISSUE_NUMBER}"
+          fi
+          BRANCH="ai/issue-${ISSUE_NUMBER}"
+
+          git checkout -B "${BRANCH}" "origin/${BASE_BRANCH}"
+
+          {
+            echo "# GitHub Issue #${ISSUE_NUMBER}: ${CLEAN_TITLE}"
+            echo ""
+            echo "## Issue Description"
+            jq -r '.body // "(No description provided)"' /tmp/issue.json
+            echo ""
+            COMMENTS_COUNT=$(jq '.comments | length' /tmp/issue.json)
+            if [ "$COMMENTS_COUNT" -gt 0 ]; then
+              echo "## Issue Comments"
+              jq -r '.comments[] | "### Comment by @\(.author.login) (\(.createdAt))\n\(.body)\n"' /tmp/issue.json
+            fi
+            for GUIDE in review.md AGENTS.md GEMINI.md; do
+              if [ -f "${GUIDE}" ]; then
+                echo ""
+                echo "## Repository Guidelines (${GUIDE})"
+                cat "${GUIDE}"
+              fi
+            done
+          } > /tmp/issue-context.md
+
+          {
+            echo "branch=${BRANCH}"
+            echo "clean_title<<EOF_AI_TITLE"
+            echo "${CLEAN_TITLE}"
+            echo "EOF_AI_TITLE"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Run Gemini CLI to implement issue
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ inputs.gemini-model }}
+          GEMINI_CLI_TRUST_WORKSPACE: 'true'
+        run: |
+          set -euo pipefail
+
+          GEMINI_ARGS=(--yolo)
+          if [ -n "${GEMINI_MODEL:-}" ]; then
+            GEMINI_ARGS+=(--model "${GEMINI_MODEL}")
+          fi
+
+          INSTRUCTION=$(cat <<EOF
+          You are implementing the GitHub issue provided on stdin in this repository (working directory: ${WORKING_DIR}).
+
+          Instructions:
+          1. Inspect the relevant existing files first and follow the project's existing architecture, style, types, and any repository guidelines provided.
+          2. Implement all requirements and acceptance criteria from the issue with minimal, focused changes. Avoid unrelated refactors.
+          3. Do NOT edit files under .github/workflows/ or commit secrets.
+          4. Run the project's lint, typecheck, test, and build checks and fix any issues they report.
+          5. Do NOT run \`git commit\`, \`git push\`, or \`gh pr create\` — leave all changes in the working tree.
+          6. Write a concise markdown summary of your changes (3-6 bullet points) to \`/tmp/ai-pr-summary.md\`.
+          EOF
+          )
+
+          cat /tmp/issue-context.md | gemini "${GEMINI_ARGS[@]}" -p "${INSTRUCTION}"
+
+      - name: Verify changes (with automatic fix-up retries)
+        id: verify
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ inputs.gemini-model }}
+          GEMINI_CLI_TRUST_WORKSPACE: 'true'
+        run: |
+          set -euo pipefail
+
+          cleanup_and_guard() {
+            if [ -d ".gemini" ] && [ -z "$(git ls-files .gemini)" ]; then
+              rm -rf .gemini
+            fi
+
+            if [ -z "$(git status --porcelain)" ]; then
+              echo "failure_reason=Gemini finished without modifying any files." >> "$GITHUB_OUTPUT"
+              echo "::error::No file changes were produced."
+              exit 1
+            fi
+
+            if git status --porcelain -- .github/workflows | grep -q .; then
+              echo "failure_reason=Refusing to push automated edits to .github/workflows/." >> "$GITHUB_OUTPUT"
+              echo "::error::AI attempted to modify .github/workflows/."
+              exit 1
+            fi
+          }
+
+          run_checks() {
+            : > /tmp/verify-steps.md
+            (
+              cd "${WORKING_DIR}"
+              if [ -n "${VERIFY_COMMAND:-}" ]; then
+                echo "=== Custom verify command ==="
+                bash -euo pipefail -c "${VERIFY_COMMAND}"
+                echo "- [x] Custom verification passed" >> /tmp/verify-steps.md
+              elif [ -f "package.json" ]; then
+                if jq -e '.scripts.lint // empty' package.json >/dev/null; then
+                  echo "=== npm run lint ==="
+                  npm run lint
+                  echo "- [x] \`npm run lint\`" >> /tmp/verify-steps.md
+                fi
+                if [ -f "tsconfig.json" ]; then
+                  echo "=== npx tsc --noEmit ==="
+                  npx tsc --noEmit
+                  echo "- [x] \`npx tsc --noEmit\`" >> /tmp/verify-steps.md
+                fi
+                TEST_SCRIPT=$(jq -r '.scripts.test // empty' package.json)
+                if [ -n "${TEST_SCRIPT}" ] && [[ "${TEST_SCRIPT}" != *"no test specified"* ]]; then
+                  echo "=== npm test ==="
+                  npm test
+                  echo "- [x] \`npm test\`" >> /tmp/verify-steps.md
+                fi
+                if jq -e '.scripts.build // empty' package.json >/dev/null; then
+                  echo "=== npm run build ==="
+                  npm run build
+                  echo "- [x] \`npm run build\`" >> /tmp/verify-steps.md
+                fi
+              else
+                echo "No package.json or verify-command configured; skipping automated build/test checks."
+                echo "- [ ] No automated verify command configured" >> /tmp/verify-steps.md
+              fi
+            ) > /tmp/verify.log 2>&1
+          }
+
+          cleanup_and_guard
+
+          ATTEMPT=0
+          while ! run_checks; do
+            ATTEMPT=$((ATTEMPT + 1))
+            if [ "${ATTEMPT}" -gt "${MAX_FIX_ATTEMPTS}" ]; then
+              echo "Verification failed after ${MAX_FIX_ATTEMPTS} fix-up attempt(s):"
+              tail -n 150 /tmp/verify.log || true
+              echo "failure_reason=Verification checks failed even after ${MAX_FIX_ATTEMPTS} automatic fix-up attempt(s)." >> "$GITHUB_OUTPUT"
+              exit 1
+            fi
+
+            echo "Verification failed (attempt ${ATTEMPT}/${MAX_FIX_ATTEMPTS}). Running Gemini fix-up pass..."
+            tail -n 120 /tmp/verify.log || true
+
+            GEMINI_ARGS=(--yolo)
+            if [ -n "${GEMINI_MODEL:-}" ]; then
+              GEMINI_ARGS+=(--model "${GEMINI_MODEL}")
+            fi
+
+            FIX_PROMPT=$(cat <<'EOF'
+            The repository verification checks failed with the log provided on stdin.
+            Fix the errors cleanly without breaking the issue requirements.
+            Do NOT edit files under .github/workflows/, and do NOT run `git commit`, `git push`, or `gh pr create`.
+            Update `/tmp/ai-pr-summary.md` if your fix changed the approach.
+            EOF
+            )
+
+            tail -n 250 /tmp/verify.log | gemini "${GEMINI_ARGS[@]}" -p "${FIX_PROMPT}"
+            cleanup_and_guard
+          done
+
+          echo "All verification checks passed."
+
+      - name: Commit, push, and open PR
+        id: pr
+        env:
+          BRANCH: ${{ steps.context.outputs.branch }}
+          CLEAN_TITLE: ${{ steps.context.outputs.clean_title }}
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -A
+          if git diff --cached --quiet; then
+            echo "::error::No staged changes to commit."
+            exit 1
+          fi
+
+          git commit -m "${CLEAN_TITLE} (#${ISSUE_NUMBER})"
+          git push --force origin "HEAD:refs/heads/${BRANCH}"
+
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          {
+            echo "Closes #${ISSUE_NUMBER}"
+            echo ""
+            echo "## Summary"
+            if [ -s /tmp/ai-pr-summary.md ]; then
+              cat /tmp/ai-pr-summary.md
+            else
+              echo "Automated implementation for #${ISSUE_NUMBER} generated by Gemini CLI."
+            fi
+            echo ""
+            echo "## Verification"
+            if [ -s /tmp/verify-steps.md ]; then
+              cat /tmp/verify-steps.md
+            else
+              echo "- [x] Verification checks passed"
+            fi
+            echo ""
+            echo "---"
+            echo "_Generated automatically from [workflow run](${RUN_URL})._"
+          } > /tmp/pr-body.md
+
+          EXISTING_PR_URL=$(gh pr list --head "${BRANCH}" --state open --json url --jq '.[0].url // empty')
+          if [ -n "${EXISTING_PR_URL}" ]; then
+            gh pr edit "${EXISTING_PR_URL}" --title "${CLEAN_TITLE}" --body-file /tmp/pr-body.md
+            PR_URL="${EXISTING_PR_URL}"
+            COMMENT_TEXT="Updated existing PR: ${PR_URL}"
+          else
+            PR_ARGS=(--base "${BASE_BRANCH}" --head "${BRANCH}" --title "${CLEAN_TITLE}" --body-file /tmp/pr-body.md)
+            if [ "${DRAFT_PR}" = "true" ]; then
+              PR_ARGS+=(--draft)
+            fi
+            PR_URL=$(gh pr create "${PR_ARGS[@]}")
+            COMMENT_TEXT="Opened PR: ${PR_URL}"
+          fi
+
+          gh issue edit "${ISSUE_NUMBER}" \
+            --remove-label "ai-in-progress" \
+            --add-label "ai-pr-open"
+
+          gh issue comment "${ISSUE_NUMBER}" --body "${COMMENT_TEXT}"
+          echo "pr_url=${PR_URL}" >> "$GITHUB_OUTPUT"
+
+      - name: Handle failure
+        if: failure() && steps.start.outcome == 'success'
+        env:
+          FAILURE_REASON: ${{ steps.verify.outputs.failure_reason }}
+        run: |
+          set -euo pipefail
+
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          REASON="${FAILURE_REASON:-The workflow encountered an error while implementing this issue.}"
+
+          gh issue edit "${ISSUE_NUMBER}" \
+            --remove-label "ai-in-progress" \
+            --add-label "ai-failed" || true
+
+          gh issue comment "${ISSUE_NUMBER}" --body "Automated AI PR creation failed: ${REASON}
+
+          - Inspect logs in [this workflow run](${RUN_URL}).
+          - To retry, clarify the issue or add a comment and re-apply the \`${TRIGGER_LABEL}\` label."
