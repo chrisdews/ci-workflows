@@ -134,13 +134,13 @@ jobs:
           elif [ -f /tmp/ci-defaults/gemini/config.json ]; then
             cp /tmp/ci-defaults/gemini/config.json /tmp/gemini-config.json
           else
-            echo '{"default":{"model":"gemini-2.5-pro","prompt":"gemini/prompts/review.md","max_diff_bytes":200000},"teams":{}}' > /tmp/gemini-config.json
+            echo '{"default":{"model":"gemini-3.8-flash","prompt":"gemini/prompts/review.md","max_diff_bytes":200000},"teams":{}}' > /tmp/gemini-config.json
           fi
 
           # Match branch naming `<TICKET>-<slug>` against `teams` overrides in config.json.
           TICKET_KEY=$(printf '%s' "$HEAD_REF" | sed -n 's/^\([A-Za-z][A-Za-z0-9]*\)-.*/\1/p' | tr '[:lower:]' '[:upper:]')
 
-          DEFAULT_MODEL=$(jq -r '.default.model // "gemini-2.5-pro"' /tmp/gemini-config.json)
+          DEFAULT_MODEL=$(jq -r '.default.model // "gemini-3.8-flash"' /tmp/gemini-config.json)
           TEAM_MODEL=$(jq -r --arg key "$TICKET_KEY" '.teams[$key].model // empty' /tmp/gemini-config.json)
           MODEL="${INPUT_MODEL:-${TEAM_MODEL:-$DEFAULT_MODEL}}"
 
