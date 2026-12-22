@@ -224,13 +224,29 @@ jobs:
             contents: [{ role: "user", parts: [{ text: $text }] }]
           }' > /tmp/gemini-request.json
 
-          HTTP_CODE=$(curl -sS --max-time 120 \
-            -o /tmp/gemini-response.json \
-            -w '%{http_code}' \
-            -H 'Content-Type: application/json' \
-            -H "x-goog-api-key: ${GEMINI_API_KEY}" \
-            -d @/tmp/gemini-request.json \
-            "https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent")
+          HTTP_CODE=0
+          for ATTEMPT in 1 2 3; do
+            HTTP_CODE=$(curl -sS --max-time 120 \
+              -o /tmp/gemini-response.json \
+              -w '%{http_code}' \
+              -H 'Content-Type: application/json' \
+              -H "x-goog-api-key: ${GEMINI_API_KEY}" \
+              -d @/tmp/gemini-request.json \
+              "https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent")
+
+            if [ "$HTTP_CODE" -ge 200 ] && [ "$HTTP_CODE" -lt 300 ]; then
+              break
+            fi
+
+            if [ "$HTTP_CODE" = "429" ] || [ "$HTTP_CODE" = "503" ]; then
+              WAIT=$((ATTEMPT * 10))
+              echo "::warning::Gemini API returned HTTP ${HTTP_CODE} (attempt ${ATTEMPT}/3); retrying in ${WAIT}s..."
+              sleep "$WAIT"
+              continue
+            fi
+
+            break
+          done
 
           if [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 300 ]; then
             echo "::error::Gemini API returned HTTP ${HTTP_CODE}"
