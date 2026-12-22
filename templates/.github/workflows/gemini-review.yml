@@ -1,0 +1,35 @@
+name: Gemini PR Review
+
+on:
+  pull_request:
+    types: [opened, reopened, ready_for_review, synchronize]
+  issue_comment:
+    types: [created]
+
+concurrency:
+  group: gemini-review-${{ github.event.pull_request.number || github.event.issue.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: read
+
+jobs:
+  review:
+    if: github.event_name == 'pull_request'
+    uses: chrisdews/ci-workflows/.github/workflows/gemini-review.yml@main
+    with:
+      mode: review
+      gemini-model: ${{ vars.GEMINI_MODEL }}
+    secrets:
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+
+  mention:
+    if: github.event_name == 'issue_comment'
+    uses: chrisdews/ci-workflows/.github/workflows/gemini-review.yml@main
+    with:
+      mode: mention
+      gemini-model: ${{ vars.GEMINI_MODEL }}
+    secrets:
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
